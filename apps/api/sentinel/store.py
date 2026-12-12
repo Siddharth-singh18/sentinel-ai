@@ -33,6 +33,12 @@ def uid():
 
 @contextmanager
 def database(write=False):
+    if os.getenv("SENTINEL_REQUIRE_POSTGRES") == "1" and not os.getenv("SENTINEL_DATABASE_URL"):
+        raise RuntimeError("SENTINEL_DATABASE_URL is required for this deployment")
+    if dsn := os.getenv("SENTINEL_DATABASE_URL"):
+        with postgres_database(dsn,write) as connection:
+            yield connection
+        return
     path = Path(os.getenv("SENTINEL_DB", "data/sentinel.db"))
     path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     try:
@@ -56,13 +62,44 @@ def database(write=False):
         connection.close()
 
 
+class Postgres:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=()):
+        return self.connection.execute(sql.replace("?", "%s"), params)
+
+    def executemany(self, sql, params):
+        with self.connection.cursor() as cursor:
+            cursor.executemany(sql.replace("?", "%s"), params)
+
+    def lock_writes(self):
+        # Preserve case and ingestion transaction ordering across processes.
+        self.execute("SELECT pg_advisory_xact_lock(197332601)")
+
+
+@contextmanager
+def postgres_database(dsn, write):
+    from psycopg import connect
+    from psycopg.rows import dict_row
+
+    with connect(dsn, row_factory=dict_row, connect_timeout=10, prepare_threshold=None) as connection:
+        db = Postgres(connection)
+        if write:
+            db.lock_writes()
+        yield db
+
+
+def bucket(db, timestamp, divisor):
+    quotient = f"{timestamp}/{divisor}"
+    return f"CAST(FLOOR({quotient}) AS BIGINT)" if isinstance(db, Postgres) else f"CAST({quotient} AS INTEGER)"
+
+
 def rows(db, sql, params=()):
     return [dict(row) for row in db.execute(sql, params)]
 
 
-def setup(db):
-    db.executescript("""
-    PRAGMA journal_mode=WAL;
+SCHEMA = """
     CREATE TABLE IF NOT EXISTS organizations(id TEXT PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, tenant TEXT NOT NULL REFERENCES organizations(id), email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), refresh TEXT UNIQUE, expires REAL, refresh_expires REAL);
@@ -71,7 +108,7 @@ def setup(db):
     CREATE TABLE IF NOT EXISTS events(id TEXT, tenant TEXT REFERENCES organizations(id), timestamp REAL, received REAL, source TEXT, event_type TEXT, severity TEXT, username TEXT, ip TEXT, hostname TEXT, payload TEXT, PRIMARY KEY(tenant,id));
     CREATE INDEX IF NOT EXISTS events_recent ON events(tenant,timestamp DESC);
     CREATE INDEX IF NOT EXISTS events_rule ON events(tenant,event_type,hostname,username,ip,timestamp);
-    CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY, tenant TEXT REFERENCES organizations(id), name TEXT, event_type TEXT, threshold INTEGER, window INTEGER, severity TEXT, enabled INTEGER DEFAULT 1, version INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY, tenant TEXT REFERENCES organizations(id), name TEXT, event_type TEXT, threshold INTEGER, "window" INTEGER, severity TEXT, enabled INTEGER DEFAULT 1, version INTEGER DEFAULT 1);
     CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, tenant TEXT REFERENCES organizations(id), title TEXT, hostname TEXT, severity TEXT, score INTEGER, status TEXT, created REAL, updated REAL, assignee TEXT DEFAULT '');
     CREATE INDEX IF NOT EXISTS incidents_recent ON incidents(tenant,updated DESC);
     CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, tenant TEXT REFERENCES organizations(id), rule_id TEXT REFERENCES rules(id), incident_id TEXT REFERENCES incidents(id), title TEXT, severity TEXT, hostname TEXT, entity TEXT, timestamp REAL, evidence TEXT);
@@ -87,10 +124,6 @@ def setup(db):
     );
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT REFERENCES organizations(id), actor TEXT, action TEXT, target TEXT, timestamp REAL);
     CREATE INDEX IF NOT EXISTS audit_recent ON audit(tenant,id DESC);
-    CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
-    BEGIN SELECT RAISE(ABORT, 'Audit entries are append-only'); END;
-    CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
-    BEGIN SELECT RAISE(ABORT, 'Audit entries are append-only'); END;
     CREATE TABLE IF NOT EXISTS rate_limits(bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, expires REAL NOT NULL);
     CREATE INDEX IF NOT EXISTS rate_limit_expiry ON rate_limits(expires);
     CREATE TABLE IF NOT EXISTS ingestion_jobs(
@@ -100,8 +133,33 @@ def setup(db):
         created REAL NOT NULL, result TEXT, UNIQUE(tenant,request_key)
     );
     CREATE INDEX IF NOT EXISTS ingestion_pending ON ingestion_jobs(status,available);
-    """)
-    db.execute("BEGIN IMMEDIATE")
+"""
+
+
+def setup(db):
+    if isinstance(db,Postgres):
+        db.lock_writes()
+        schema = SCHEMA.replace(" REAL"," DOUBLE PRECISION").replace(
+            "INTEGER PRIMARY KEY AUTOINCREMENT","BIGSERIAL PRIMARY KEY")
+        for statement in schema.split(";"):
+            if statement.strip():
+                db.execute(statement)
+        db.execute("ALTER TABLE alerts ADD COLUMN IF NOT EXISTS event_cursor BIGSERIAL")
+        db.execute("CREATE INDEX IF NOT EXISTS alerts_stream ON alerts(tenant,event_cursor)")
+        db.execute("""CREATE OR REPLACE FUNCTION sentinel_audit_append_only() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Audit entries are append-only'; END; $$""")
+        db.execute("DROP TRIGGER IF EXISTS audit_append_only ON audit")
+        db.execute("""CREATE TRIGGER audit_append_only BEFORE UPDATE OR DELETE ON audit
+            FOR EACH ROW EXECUTE FUNCTION sentinel_audit_append_only()""")
+    else:
+        db.executescript("PRAGMA journal_mode=WAL;" + SCHEMA + """
+    CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
+    BEGIN SELECT RAISE(ABORT, 'Audit entries are append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT, 'Audit entries are append-only'); END;
+        """)
+        db.execute("BEGIN IMMEDIATE")
+
     if os.getenv("SENTINEL_DEMO", "0") == "1" and not db.execute("SELECT 1 FROM organizations WHERE id=?", (DEMO,)).fetchone():
         seed(db)
 
@@ -112,14 +170,14 @@ def consume_quota(bucket, maximum, seconds):
     with database(True) as db:
         db.execute("DELETE FROM rate_limits WHERE expires <= ?", (current,))
         count = db.execute("""INSERT INTO rate_limits VALUES (?,1,?)
-            ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count""",
-            (bucket,expires)).fetchone()[0]
+            ON CONFLICT(bucket) DO UPDATE SET count=rate_limits.count+1 RETURNING count AS value""",
+            (bucket,expires)).fetchone()["value"]
     return max(0, int(expires-current)+1) if count > maximum else 0
 
 
 def bootstrap(db, tenant, name):
     db.execute("INSERT INTO organizations VALUES (?,?)", (tenant, name))
-    db.executemany("INSERT INTO rules(id,tenant,name,event_type,threshold,window,severity) VALUES (?,?,?,?,?,?,?)",
+    db.executemany('INSERT INTO rules(id,tenant,name,event_type,threshold,"window",severity) VALUES (?,?,?,?,?,?,?)',
                    [(uid(), tenant, *rule) for rule in DEFAULT_RULES])
     db.executemany("INSERT INTO documents VALUES (?,?,?,?,?)",
                    [(uid(), tenant, title, body, now()) for title, body in PLAYBOOKS])
@@ -128,8 +186,8 @@ def bootstrap(db, tenant, name):
 
 def indicator_rule(db, tenant):
     rule_id = "indicator:"+tenant
-    db.execute("""INSERT OR IGNORE INTO rules(id,tenant,name,event_type,threshold,window,severity)
-        VALUES (?,?,'Watchlisted source address','@watchlist',1,600,'high')""", (rule_id,tenant))
+    db.execute("""INSERT INTO rules(id,tenant,name,event_type,threshold,"window",severity)
+        VALUES (?,?,'Watchlisted source address','@watchlist',1,600,'high') ON CONFLICT(id) DO NOTHING""", (rule_id,tenant))
     return rule_id
 
 
@@ -145,13 +203,13 @@ def ingest(db, tenant, event):
     ip = event["actor"]["source_ip"]
     event_id = event["event_id"] or uid()
     inserted = db.execute(
-        "INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant,id) DO NOTHING",
         (event_id, tenant, timestamp, now(), event["source"], event["event_type"], event["severity"],
          username, ip, hostname, json.dumps({**event, "event_id": event_id})),
     ).rowcount
     if not inserted:
         return {"id": event_id, "duplicate": True, "alerts": []}
-    db.execute("INSERT OR IGNORE INTO assets VALUES (?,?,?,?,?)",
+    db.execute("INSERT INTO assets VALUES (?,?,?,?,?) ON CONFLICT(tenant,hostname) DO NOTHING",
                (uid(), tenant, hostname, event["asset"].get("kind","Endpoint"), now()))
     alerts = []
     entity = json.dumps([hostname, username, ip])
@@ -200,13 +258,13 @@ def correlate(db, tenant, rule, hostname, entity, timestamp, evidence):
         incident_id = related["id"]
         severity = max((severity, related["severity"]), key=SEVERITIES.get)
         score = min(100, max(score, related["score"]) + 5)
-        db.execute("UPDATE incidents SET severity=?,score=?,updated=max(updated,?) WHERE id=? AND tenant=?",
-                   (severity, score, timestamp, incident_id, tenant))
+        db.execute("UPDATE incidents SET severity=?,score=?,updated=CASE WHEN updated>? THEN updated ELSE ? END WHERE id=? AND tenant=?",
+                   (severity, score, timestamp, timestamp, incident_id, tenant))
     else:
         db.execute("INSERT INTO incidents VALUES (?,?,?,?,?,?,?,?,?,?)",
                    (incident_id, tenant, rule["name"], hostname, severity, score, "Open", timestamp, timestamp, ""))
     alert_id = uid()
-    db.execute("INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?)",
+    db.execute("INSERT INTO alerts(id,tenant,rule_id,incident_id,title,severity,hostname,entity,timestamp,evidence) VALUES (?,?,?,?,?,?,?,?,?,?)",
                (alert_id, tenant, rule["id"], incident_id, rule["name"], rule["severity"], hostname,
                 entity, timestamp, json.dumps(evidence)))
     return alert_id

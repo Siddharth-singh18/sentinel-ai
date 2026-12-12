@@ -7,8 +7,15 @@ export SENTINEL_HTTP_PORT=${SENTINEL_STAGING_TEST_HTTP_PORT:-18080}
 export SENTINEL_HTTPS_PORT=${SENTINEL_STAGING_TEST_HTTPS_PORT:-18443}
 export COMPOSE_PROJECT_NAME="sentinel-staging-test-$$"
 export COMPOSE_FILE=docker-compose.yml:compose.staging.yml
+if [[ ${SENTINEL_TEST_POSTGRES:-0} == 1 ]]; then
+  export COMPOSE_FILE="$COMPOSE_FILE:infrastructure/staging/postgres-test.yml"
+fi
 
 work=$(mktemp -d)
+if [[ ${SENTINEL_TEST_POSTGRES:-0} == 1 ]]; then
+  export SENTINEL_TEST_ADMIN_PASSWORD
+  SENTINEL_TEST_ADMIN_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+fi
 cleanup() {
   local result=$?
   if (( result != 0 )); then docker compose logs --tail=30 >&2 || true; fi
@@ -41,12 +48,14 @@ from urllib.request import Request, urlopen
 origin = f"https://localhost:{os.environ['SENTINEL_HTTPS_PORT']}"
 tls = ssl.create_default_context(cafile=sys.argv[1])
 email = "staging-smoke@example.test"
-password = secrets.token_urlsafe(24)
-subprocess.run(
-    ["docker", "compose", "exec", "-T", "api", "/app/.venv/bin/python", "-m",
-     "sentinel.provision", "--email", email, "--organization", "Staging Verification", "--password-stdin"],
-    input=password+"\n", text=True, check=True,
-)
+password = os.getenv("SENTINEL_TEST_ADMIN_PASSWORD")
+if not password:
+    password = secrets.token_urlsafe(24)
+    subprocess.run(
+        ["docker", "compose", "exec", "-T", "api", "/app/.venv/bin/python", "-m",
+         "sentinel.provision", "--email", email, "--organization", "Staging Verification", "--password-stdin"],
+        input=password+"\n", text=True, check=True,
+    )
 
 
 def call(path, body=None, headers=None, expected=200):
@@ -59,7 +68,7 @@ def call(path, body=None, headers=None, expected=200):
     except HTTPError as exc:
         response = exc
     with response:
-        assert response.status == expected, (path, response.status, response.read(500))
+        assert response.status == expected, (path, response.status)
         assert response.headers.get("Strict-Transport-Security")
         return json.load(response)
 
@@ -83,8 +92,17 @@ for _ in range(30):
     time.sleep(0.25)
 else:
     raise RuntimeError("Staging ingestion job exceeded the test deadline")
-incident, = call("/incidents", headers=admin)
+assert call("/analytics/overview?hours=24", headers=admin)["events"] == 1
+assert call("/events/search?q=staging-test-host", headers=admin)[0]["id"] == event["event_id"]
+assert call("/models", headers=admin)["training_windows"] > 0
+assert len(call("/alerts?severity=critical", headers=admin)) == 1
+incident, = call("/incidents?severity=critical&q=staging-test-host", headers=admin)
 report = call("/incidents/"+incident["id"]+"/investigate", {}, admin)["report"]
 assert report["evidence"][0]["id"] == event["event_id"]
+if os.getenv("SENTINEL_TEST_POSTGRES") == "1":
+    subprocess.run(["docker","compose","restart","api"],check=True)
+    subprocess.run(["docker","compose","up","--no-build","--wait","--wait-timeout","45"],check=True)
+    assert call("/events/"+event["event_id"],headers=admin)["id"] == event["event_id"]
+    print("PostgreSQL retained the event and session across an API restart.")
 print("HTTPS staging verified: closed signup, private login, collector queue, incident and verified evidence.")
 PY

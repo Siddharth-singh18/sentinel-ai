@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from ipaddress import ip_address
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.concurrency import run_in_threadpool
@@ -19,7 +19,8 @@ from typing import Annotated
 
 from .analysis import activity_model, retrieve
 from .copilot import rank_passages
-from .store import DEMO, audit, bootstrap, consume_quota, database, indicator_rule, ingest, now, rows, setup, uid
+from .worker import process_one
+from .store import DEMO, Postgres, audit, bootstrap, bucket, consume_quota, database, indicator_rule, ingest, now, rows, setup, uid
 
 Severity = Literal["info", "low", "medium", "high", "critical"]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -29,6 +30,7 @@ Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 async def lifespan(app):
     with database() as db:
         setup(db)
+    provision_hosted_workspace()
     yield
 
 
@@ -297,6 +299,28 @@ def create_workspace(db, body: Registration, audit_action):
     return {"id":user_id,"tenant":tenant,"email":body.email,"role":"admin"}
 
 
+def provision_hosted_workspace():
+    email = os.getenv("SENTINEL_ADMIN_EMAIL")
+    password = os.getenv("SENTINEL_ADMIN_PASSWORD")
+    if not email and not password:
+        return
+    if not email or not password:
+        raise RuntimeError("Set both SENTINEL_ADMIN_EMAIL and SENTINEL_ADMIN_PASSWORD")
+    with database(True) as db:
+        if not db.execute("SELECT 1 FROM users WHERE email=?",(email.lower(),)).fetchone():
+            try:
+                body = Registration(email=email,password=password,
+                                    organization=os.getenv("SENTINEL_ORGANIZATION","Sentinel Staging"))
+            except ValueError:
+                raise RuntimeError("Invalid hosted administrator configuration") from None
+            create_workspace(db,body,"organization.provisioned")
+
+
+def wake_ingestion(tasks):
+    if os.getenv("SENTINEL_INLINE_WORKER","0") == "1":
+        tasks.add_task(process_one)
+
+
 @app.post(V+"/auth/register", status_code=201)
 def register(body: Registration, request: Request):
     if not registration_enabled():
@@ -359,7 +383,7 @@ def add_member(body: Member, user=Depends(permit("admin"))):
 @app.get(V+"/assets")
 def assets(user=Depends(read)):
     with workspace(user) as (db,t):
-        return rows(db,"""SELECT a.*, (SELECT count(*) FROM events e WHERE e.tenant=a.tenant AND e.hostname=a.hostname) AS events,
+        return rows(db,"""SELECT a.*, (SELECT count(*) AS total FROM events e WHERE e.tenant=a.tenant AND e.hostname=a.hostname) AS events,
             (SELECT max(timestamp) FROM events e WHERE e.tenant=a.tenant AND e.hostname=a.hostname) AS last_seen
             FROM assets a WHERE tenant=? ORDER BY hostname LIMIT 500""",(t,))
 
@@ -368,7 +392,7 @@ def assets(user=Depends(read)):
 def add_asset(body: AssetInput,user=Depends(write)):
     with workspace(user,True) as (db,t):
         asset_id = uid()
-        if not db.execute("INSERT OR IGNORE INTO assets VALUES (?,?,?,?,?)",
+        if not db.execute("INSERT INTO assets VALUES (?,?,?,?,?) ON CONFLICT(tenant,hostname) DO NOTHING",
                           (asset_id,t,body.hostname.lower(),body.kind,now())).rowcount:
             error(409,"Hostname already registered")
         record(db,user,"asset.registered",asset_id)
@@ -394,7 +418,7 @@ def batch(body: Batch,user=Depends(collect)):
 
 
 @app.post(V+"/events/jobs",status_code=202)
-def enqueue(body: Batch, idempotency_key: Annotated[str, Header(min_length=8,max_length=128)],
+def enqueue(body: Batch, tasks: BackgroundTasks, idempotency_key: Annotated[str, Header(min_length=8,max_length=128)],
             user=Depends(collect)):
     quota("ingest:"+user["id"], 300, 60)
     canonical = body.model_dump(mode="json",exclude_unset=True)
@@ -405,8 +429,10 @@ def enqueue(body: Batch, idempotency_key: Annotated[str, Header(min_length=8,max
         if existing:
             if existing["fingerprint"] != fingerprint:
                 error(409,"Idempotency key already used with a different batch")
+            if existing["status"] == "queued":
+                wake_ingestion(tasks)
             return {"id":existing["id"],"status":existing["status"]}
-        queued = db.execute("SELECT count(*) FROM ingestion_jobs WHERE tenant=? AND status='queued'",(t,)).fetchone()[0]
+        queued = db.execute("SELECT count(*) AS total FROM ingestion_jobs WHERE tenant=? AND status='queued'",(t,)).fetchone()["total"]
         if queued >= 100:
             raise HTTPException(429,"Workspace ingestion queue is full",headers={"Retry-After":"5"})
         job_id,created = uid(),now()
@@ -414,15 +440,18 @@ def enqueue(body: Batch, idempotency_key: Annotated[str, Header(min_length=8,max
         db.execute("""INSERT INTO ingestion_jobs(id,tenant,actor,request_key,fingerprint,payload,status,available,created)
             VALUES (?,?,?,?,?,?,'queued',?,?)""",(job_id,t,user["id"],idempotency_key,fingerprint,payload,created,created))
         record(db,user,"ingestion.queued",job_id)
+        wake_ingestion(tasks)
         return {"id":job_id,"status":"queued"}
 
 
 @app.get(V+"/events/jobs/{item_id}")
-def job_status(item_id: str,user=Depends(collect)):
+def job_status(item_id: str,tasks: BackgroundTasks,user=Depends(collect)):
     with workspace(user) as (db,t):
         job = get(db,t,"ingestion_jobs",item_id)
         if user["role"]=="collector" and user["id"]!=job["actor"]:
             error(404,"Record not found")
+        if job["status"] == "queued":
+            wake_ingestion(tasks)
         return {"id":job["id"],"status":job["status"],"attempts":job["attempts"],
                 "result":json.loads(job["result"]) if job["result"] else None}
 
@@ -462,7 +491,7 @@ def search(q: str=Query("",max_length=150),severity: Severity | None=None,
     with workspace(user) as (db,t):
         like = "%"+q.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%"
         return rows(db,"""SELECT id,timestamp,source,event_type,severity,username,ip,hostname FROM events
-            WHERE tenant=? AND (? IS NULL OR severity=?) AND
+            WHERE tenant=? AND (CAST(? AS TEXT) IS NULL OR severity=?) AND
             (event_type LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\' OR hostname LIKE ? ESCAPE '\\'
             OR username LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')
             ORDER BY timestamp DESC,id LIMIT ? OFFSET ?""",(t,severity,severity,*([like]*6),limit,offset))
@@ -487,7 +516,7 @@ def add_rule(body: RuleInput,user=Depends(manage)):
     with workspace(user,True) as (db,t):
         rule_id = uid()
         db.execute("INSERT INTO rules VALUES (?,?,?,?,?,?,?,?,1)",
-                   (rule_id,t,body.name,body.event_type,body.threshold,body.window,body.severity,body.enabled))
+                   (rule_id,t,body.name,body.event_type,body.threshold,body.window,body.severity,int(body.enabled)))
         record(db,user,"rule.created",rule_id)
         return get(db,t,"rules",rule_id)
 
@@ -498,8 +527,8 @@ def update_rule(item_id: str,body: RuleInput,user=Depends(manage)):
         get(db,t,"rules",item_id)
         if item_id == "indicator:"+t:
             error(409,"Manage watchlisted addresses from Threat Intel")
-        db.execute("""UPDATE rules SET name=?,event_type=?,threshold=?,window=?,severity=?,enabled=?,version=version+1
-            WHERE id=? AND tenant=?""", (body.name,body.event_type,body.threshold,body.window,body.severity,body.enabled,item_id,t))
+        db.execute("""UPDATE rules SET name=?,event_type=?,threshold=?,"window"=?,severity=?,enabled=?,version=version+1
+            WHERE id=? AND tenant=?""", (body.name,body.event_type,body.threshold,body.window,body.severity,int(body.enabled),item_id,t))
         record(db,user,"rule.updated",item_id)
         return get(db,t,"rules",item_id)
 
@@ -508,7 +537,7 @@ def update_rule(item_id: str,body: RuleInput,user=Depends(manage)):
 def alerts(limit: int=Query(100,ge=1,le=200),offset: int=Query(0,ge=0),
            severity: Severity | None=None,user=Depends(read)):
     with workspace(user) as (db,t):
-        return rows(db,"""SELECT * FROM alerts WHERE tenant=? AND (? IS NULL OR severity=?)
+        return rows(db,"""SELECT * FROM alerts WHERE tenant=? AND (CAST(? AS TEXT) IS NULL OR severity=?)
             ORDER BY timestamp DESC,id LIMIT ? OFFSET ?""",(t,severity,severity,limit,offset))
 
 
@@ -516,8 +545,9 @@ def alerts(limit: int=Query(100,ge=1,le=200),offset: int=Query(0,ge=0),
 def incidents(limit: int=Query(100,ge=1,le=200),offset: int=Query(0,ge=0),
               severity: Severity | None=None,q: str=Query("",max_length=150),user=Depends(read)):
     with workspace(user) as (db,t):
-        return rows(db,"""SELECT * FROM incidents WHERE tenant=? AND (? IS NULL OR severity=?)
-            AND instr(lower(title || ' ' || hostname || ' ' || status),?)>0
+        find = "strpos" if isinstance(db,Postgres) else "instr"
+        return rows(db,f"""SELECT * FROM incidents WHERE tenant=? AND (CAST(? AS TEXT) IS NULL OR severity=?)
+            AND {find}(lower(title || ' ' || hostname || ' ' || status),?)>0
             ORDER BY updated DESC,id LIMIT ? OFFSET ?""",(t,severity,severity,q.lower(),limit,offset))
 
 
@@ -612,7 +642,7 @@ def indicators(user=Depends(read)):
 def add_indicator(body: Indicator,user=Depends(manage)):
     with workspace(user,True) as (db,t):
         item_id = uid()
-        if not db.execute("INSERT OR IGNORE INTO indicators VALUES (?,?,?,?,?,?)",
+        if not db.execute("INSERT INTO indicators VALUES (?,?,?,?,?,?) ON CONFLICT(tenant,ip) DO NOTHING",
                           (item_id,t,body.ip,body.label,body.source,now())).rowcount:
             error(409,"Address is already on the watchlist")
         indicator_rule(db,t)
@@ -691,19 +721,19 @@ def overview(hours: Literal["1","24","168"]="24",user=Depends(read)):
         since = end-int(hours)*3600
         step = {1:300,24:3600,168:21600}[int(hours)]
         first = int(since//step+1)*step
-        buckets = rows(db,"""SELECT CAST(timestamp/? AS INTEGER)*? AS time,count(*) AS events
+        buckets = rows(db,f"""SELECT {bucket(db,"timestamp","?")}*? AS time,count(*) AS events
             FROM events WHERE tenant=? AND timestamp>=? AND timestamp<=? GROUP BY time""",(step,step,t,since,end))
-        alert_buckets = rows(db,"""SELECT CAST(timestamp/? AS INTEGER)*? AS time,count(*) AS alerts
+        alert_buckets = rows(db,f"""SELECT {bucket(db,"timestamp","?")}*? AS time,count(*) AS alerts
             FROM alerts WHERE tenant=? AND timestamp>=? AND timestamp<=? GROUP BY time""",(step,step,t,since,end))
         events_by_time = {item["time"]:item["events"] for item in buckets}
         alerts_by_time = {item["time"]:item["alerts"] for item in alert_buckets}
         severity = rows(db,"SELECT severity,count(*) AS total FROM alerts WHERE tenant=? AND timestamp BETWEEN ? AND ? GROUP BY severity",(t,since,end))
-        previous = db.execute("SELECT count(*) FROM events WHERE tenant=? AND timestamp>=? AND timestamp<?",(t,since-int(hours)*3600,since)).fetchone()[0]
+        previous = db.execute("SELECT count(*) AS total FROM events WHERE tenant=? AND timestamp>=? AND timestamp<?",(t,since-int(hours)*3600,since)).fetchone()["total"]
         incidents_data = rows(db,"SELECT * FROM incidents WHERE tenant=? ORDER BY updated DESC LIMIT 5",(t,))
         return {"events":sum(events_by_time.values()),"previous_events":previous,"alerts":sum(alerts_by_time.values()),
-                "incidents":db.execute("SELECT count(*) FROM incidents WHERE tenant=? AND status IN ('Open','Investigating')",(t,)).fetchone()[0],
-                "assets":db.execute("SELECT count(*) FROM assets WHERE tenant=?",(t,)).fetchone()[0],
-                "sources":db.execute("SELECT count(DISTINCT source) FROM events WHERE tenant=? AND timestamp BETWEEN ? AND ?",(t,since,end)).fetchone()[0],
+                "incidents":db.execute("SELECT count(*) AS total FROM incidents WHERE tenant=? AND status IN ('Open','Investigating')",(t,)).fetchone()["total"],
+                "assets":db.execute("SELECT count(*) AS total FROM assets WHERE tenant=?",(t,)).fetchone()["total"],
+                "sources":db.execute("SELECT count(DISTINCT source) AS total FROM events WHERE tenant=? AND timestamp BETWEEN ? AND ?",(t,since,end)).fetchone()["total"],
                 "severity":severity,"recent":incidents_data,
                 "series":[{"time":time,"events":events_by_time.get(time,0),"alerts":alerts_by_time.get(time,0)}
                           for time in range(first-step,int(end)+1,step)]}
@@ -714,8 +744,9 @@ async def stream(request: Request,user=Depends(read),last_event_id: int=Header(d
                  authorization: str=Header(default="")):
     def fetch(last):
         with workspace(user) as (db,t):
-            return rows(db,"""SELECT rowid AS cursor,id,title,severity,timestamp FROM alerts
-                WHERE tenant=? AND rowid>? ORDER BY rowid LIMIT 50""",(t,last))
+            cursor = "event_cursor" if isinstance(db,Postgres) else "rowid"
+            return rows(db,f"""SELECT {cursor} AS cursor,id,title,severity,timestamp FROM alerts
+                WHERE tenant=? AND {cursor}>? ORDER BY {cursor} LIMIT 50""",(t,last))
 
     async def generate():
         last = last_event_id

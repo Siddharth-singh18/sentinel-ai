@@ -3,7 +3,7 @@ import re
 from collections import Counter
 from statistics import mean, pstdev
 
-from .store import now, rows
+from .store import bucket, now, rows
 
 
 def retrieve(db, tenant, query, limit=4):
@@ -28,8 +28,8 @@ def retrieve(db, tenant, query, limit=4):
 
 def activity_model(db, tenant):
     end = int(now() // 600) * 600
-    buckets = {int(item["bucket"]): item["total"] for item in rows(db, """
-        SELECT CAST(timestamp/600 AS INTEGER)*600 AS bucket,count(*) AS total FROM events
+    buckets = {int(item["bucket"]): item["total"] for item in rows(db, f"""
+        SELECT {bucket(db,"timestamp","600")}*600 AS bucket,count(*) AS total FROM events
         WHERE tenant=? AND timestamp>=? AND timestamp<? GROUP BY bucket""", (tenant,end-86400,end))}
     training = [buckets.get(time, 0) for time in range(end-86400, end-7200, 600)]
     evaluation = [buckets.get(time, 0) for time in range(end-7200, end, 600)]
