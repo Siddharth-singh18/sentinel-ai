@@ -34,7 +34,13 @@ def uid():
 @contextmanager
 def database(write=False):
     path = Path(os.getenv("SENTINEL_DB", "data/sentinel.db"))
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    try:
+        fd = os.open(path,os.O_CREAT | os.O_EXCL | os.O_WRONLY,0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
     connection = sqlite3.connect(path, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys=ON")

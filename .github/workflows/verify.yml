@@ -1,0 +1,38 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.9"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: uv sync --locked --python 3.12
+        working-directory: apps/api
+      - run: uv run --no-sync python -m unittest discover -s tests -v
+        working-directory: apps/api
+      - run: npm ci
+        working-directory: apps/web
+      - run: npm run typecheck && npm run build
+        working-directory: apps/web
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - run: ./scripts/verify-browser.sh
+      - run: docker compose config --quiet
+      - run: SENTINEL_DEMO=1 docker compose up --build --wait
+      - run: |
+          curl -fsS http://localhost:3000/api/v1/auth/config
+          curl -fsS -H 'Authorization: Bearer local-demo' http://localhost:3000/api/v1/analytics/overview > /tmp/sentinel-overview.json
+          node -e "if (require('/tmp/sentinel-overview.json').events < 1) process.exit(1)"
+      - if: always()
+        run: docker compose down
