@@ -30,6 +30,7 @@ export default function Console() {
   const [session,setSession] = useState<Session | null>(null);
   const [boot,setBoot] = useState(false);
   const [demo,setDemo] = useState(false);
+  const [registration,setRegistration] = useState(false);
   const [page,setPage] = useState("Overview");
   const [hours,setHours] = useState("24");
   const [overview,setOverview] = useState<Overview | null>(null);
@@ -79,9 +80,10 @@ export default function Console() {
 
   useEffect(() => {
     let activeEffect = true;
-    request<{demo:boolean}>("/auth/config").then(config => {
+    request<{demo:boolean;registration:boolean}>("/auth/config").then(config => {
       if (!activeEffect) return;
       setDemo(config.demo);
+      setRegistration(config.registration);
       let stored: Session | null = null;
       try { stored = JSON.parse(sessionStorage.getItem("sentinel-session") || "null"); } catch {}
       if (stored && (stored.access_token !== DEMO.access_token || config.demo)) save(stored);
@@ -176,7 +178,7 @@ export default function Console() {
   function signIn(value: Session) { setOverview(null); setOrg(""); setLive(false); setError(""); save(value); go("Overview"); }
 
   if (!boot) return <div className="boot"><Brand /><span>Connecting to local workspace…</span></div>;
-  if (!session) return <Auth demo={demo} initialError={error} onSession={signIn} />;
+  if (!session) return <Auth demo={demo} registration={registration} initialError={error} onSession={signIn} />;
   const workspace = org || (tenant === "demo" ? "Sentinel Labs" : "Workspace");
   const isDemo = tenant === "demo";
   const name = isDemo ? "SOC Analyst" : session.user.email.split("@")[0];

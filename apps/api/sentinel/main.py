@@ -277,23 +277,33 @@ def ready():
     return {"status": "ready"}
 
 
+def registration_enabled():
+    return os.getenv("SENTINEL_REGISTRATION", "1") == "1"
+
+
 @app.get(V+"/auth/config")
 def config():
-    return {"demo": os.getenv("SENTINEL_DEMO", "0") == "1"}
+    return {"demo": os.getenv("SENTINEL_DEMO", "0") == "1", "registration": registration_enabled()}
+
+
+def create_workspace(db, body: Registration, audit_action):
+    if db.execute("SELECT 1 FROM users WHERE email=?", (body.email,)).fetchone():
+        error(409, "Email already registered")
+    tenant, user_id, salt = uid(), uid(), secrets.token_hex(16)
+    bootstrap(db, tenant, body.organization)
+    db.execute("INSERT INTO users VALUES (?,?,?,?,?)",
+               (user_id,tenant,body.email,salt+":"+password_hash(body.password,salt),"admin"))
+    audit(db, tenant,user_id,audit_action,tenant)
+    return {"id":user_id,"tenant":tenant,"email":body.email,"role":"admin"}
 
 
 @app.post(V+"/auth/register", status_code=201)
 def register(body: Registration, request: Request):
+    if not registration_enabled():
+        error(403, "Workspace registration is disabled")
     quota("register:"+client_key(request), 20, 600)
     with database(True) as db:
-        if db.execute("SELECT 1 FROM users WHERE email=?", (body.email,)).fetchone():
-            error(409, "Email already registered")
-        tenant, user_id, salt = uid(),uid(),secrets.token_hex(16)
-        bootstrap(db, tenant, body.organization.strip())
-        db.execute("INSERT INTO users VALUES (?,?,?,?,?)",
-                   (user_id,tenant,body.email,salt+":"+password_hash(body.password,salt),"admin"))
-        audit(db, tenant,user_id,"organization.registered",tenant)
-        return new_session(db, {"id": user_id,"tenant":tenant,"email":body.email,"role":"admin"})
+        return new_session(db, create_workspace(db,body,"organization.registered"))
 
 
 @app.post(V+"/auth/login")

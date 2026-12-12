@@ -62,3 +62,4 @@ PostgreSQL and Redis, external search and object storage, trained ML/DL models a
 - [Architecture and security boundaries](docs/ARCHITECTURE.md)
 - [API and integration examples](docs/API_SPEC.md)
 - [Operations and recovery](docs/OPERATIONS.md)
+- [Private HTTPS staging](docs/STAGING.md)

@@ -26,7 +26,7 @@ export function Dialog({title,close,children,wide=false}: {title:string;close:()
   </dialog>;
 }
 
-export function Auth({demo,onSession,initialError}: {demo:boolean;onSession:(session:Session)=>void;initialError:string}) {
+export function Auth({demo,registration,onSession,initialError}: {demo:boolean;registration:boolean;onSession:(session:Session)=>void;initialError:string}) {
   const [register,setRegister] = useState(false);
   return <main className="auth-screen"><section className="card auth-card">
     <span className="brand-mark"><Shield size={27}/><Activity size={13}/></span>
@@ -40,7 +40,7 @@ export function Auth({demo,onSession,initialError}: {demo:boolean;onSession:(ses
       <Field name="email" label="Email" type="email" required/>
       <Field name="password" label="Password" type="password" required minLength={12}/>
     </Form>
-    <button className="button full" onClick={() => setRegister(!register)}>{register?"Use an existing account":"Create a private workspace"}</button>
+    {registration && <button className="button full" onClick={() => setRegister(!register)}>{register?"Use an existing account":"Create a private workspace"}</button>}
     {demo && <button className="button full" onClick={() => onSession(DEMO)}><Sparkles size={16}/> Open demo workspace</button>}
   </section></main>;
 }

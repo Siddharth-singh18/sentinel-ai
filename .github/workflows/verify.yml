@@ -28,6 +28,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: apps/web
       - run: ./scripts/verify-browser.sh
+      - run: ./scripts/verify-staging.sh
       - run: docker compose config --quiet
       - run: SENTINEL_DEMO=1 docker compose up --build --wait
       - run: |
