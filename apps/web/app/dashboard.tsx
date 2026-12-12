@@ -21,7 +21,7 @@ export function Status({ value }: { value: string }) {
 export function IncidentsTable({ items, open }: { items: Incident[]; open: (id: string) => void }) {
   if (!items.length) return <div className="empty"><ShieldAlert size={24} />No incidents found.</div>;
   return <div className="table-scroll"><table><thead><tr>
-    <th>Incident</th><th>Severity</th><th>Asset</th><th>Status</th><th>Last seen</th><th><span className="sr-only">Open</span></th>
+    <th>Incident</th><th>Severity</th><th>Asset</th><th>Status</th><th>Last seen</th><th aria-label="Open incident" />
   </tr></thead><tbody>{items.map(item => <tr key={item.id}>
     <td><button className="table-title" onClick={() => open(item.id)}><span className={"incident-icon " + item.severity}><TriangleAlert size={15} /></span><span>{item.title}<small>INC-{item.id.slice(0, 6).toUpperCase()}</small></span></button></td>
     <td><Severity value={item.severity} /></td><td className="mono muted">{item.hostname}</td>
@@ -76,7 +76,7 @@ export function Dashboard({ data, hours, setHours, navigate, open, live }: {
               <CartesianGrid vertical={false} stroke="#253443" strokeDasharray="4 5" />
               <XAxis dataKey="time" tickFormatter={timeLabel} axisLine={false} tickLine={false} tickMargin={9} minTickGap={32} tick={{ fill: "#8195aa", fontSize: 11 }} />
               <YAxis allowDecimals={false} axisLine={false} tickLine={false} tickMargin={8} tick={{ fill: "#8195aa", fontSize: 11 }} />
-              <Tooltip labelFormatter={timeLabel} contentStyle={{ background: "#132131", border: "1px solid #2d4654", borderRadius: 10 }} />
+              <Tooltip labelFormatter={value => typeof value === "number" ? timeLabel(value) : value} contentStyle={{ background: "#132131", border: "1px solid #2d4654", borderRadius: 10 }} />
               <Area type="monotone" name="Events" dataKey="events" stroke="#66e8c9" strokeWidth={2.25} fill="url(#volume)" isAnimationActive={false} />
               <Area type="monotone" name="Alerts" dataKey="alerts" stroke="#f4a66f" strokeWidth={1.7} fill="transparent" isAnimationActive={false} />
             </AreaChart>

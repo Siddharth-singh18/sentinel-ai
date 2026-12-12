@@ -44,7 +44,14 @@ test("demo dashboard, event import, evidence review and mobile navigation", { ti
     await page.getByRole("button", { name:"Open navigation" }).click();
     await page.getByRole("navigation").getByRole("button", { name:"Overview", exact:true }).click();
     await page.getByRole("heading", { name:"Operations overview" }).waitFor();
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+    const widths = await page.evaluate(() => ({
+      window: innerWidth, doc: document.documentElement.scrollWidth,
+      excess: [...document.querySelectorAll("body *")].map(node => {
+        const bounds = node.getBoundingClientRect();
+        return [node.tagName, node.getAttribute("class"), bounds.left, bounds.right];
+      }).filter(item => item[3] > innerWidth + 1).slice(0,20),
+    }));
+    assert.ok(widths.doc<=widths.window, JSON.stringify(widths));
   } finally {
     await browser.close();
   }
