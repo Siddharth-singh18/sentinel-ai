@@ -18,10 +18,12 @@ export type EventRow = {
   username: string; ip: string; hostname: string;
 };
 export type Doc = { id: string; title: string; body: string; chunk?: number };
+export type Indicator = { id: string; ip: string; label: string; source: string; created: number };
 export type Action = { id: string; kind: string; target: string; status: string; result?: string; expires: number };
 export type Report = {
   summary: string; uncertainty: string; evidence: Pick<EventRow, "id" | "source" | "event_type" | "timestamp">[];
   guidance: Doc[]; trace: string[];
+  indicator_matches?: Omit<Indicator, "created">[];
 };
 export type IncidentDetail = Incident & {
   alerts: Alert[]; investigations: { id: string; report: Report }[]; actions: Action[];

@@ -267,3 +267,10 @@ tbody tr:hover { background: #142333; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; }
 }
+.trend-chart, .donut { overflow: hidden; }
+.watchlist { margin-bottom: 16px; }
+.watchlist > .panel-head { padding: 16px 17px 13px; }
+@media (max-width: 850px) {
+  .sidebar { visibility: hidden; }
+  .sidebar.visible { visibility: visible; }
+}

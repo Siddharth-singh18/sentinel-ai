@@ -18,7 +18,8 @@ from starlette.concurrency import run_in_threadpool
 from typing import Annotated
 
 from .analysis import activity_model, retrieve
-from .store import DEMO, audit, bootstrap, consume_quota, database, ingest, now, rows, setup, uid
+from .copilot import rank_passages
+from .store import DEMO, audit, bootstrap, consume_quota, database, indicator_rule, ingest, now, rows, setup, uid
 
 Severity = Literal["info", "low", "medium", "high", "critical"]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -105,7 +106,7 @@ def principal(authorization: str = Header(default=""), x_api_key: str = Header(d
             if row:
                 return {**dict(row), "role": "collector"}
             error(401, "Invalid collector key")
-        if authorization == "Bearer local-demo" and os.getenv("SENTINEL_DEMO", "1") == "1":
+        if authorization == "Bearer local-demo" and os.getenv("SENTINEL_DEMO", "0") == "1":
             return {"id": "demo-analyst", "tenant": DEMO, "role": "admin"}
         if authorization.startswith("Bearer "):
             user = db.execute("""SELECT u.id,u.tenant,u.role FROM users u JOIN sessions s ON s.user_id=u.id
@@ -244,6 +245,17 @@ class Document(BaseModel):
     body: str = Field(min_length=1,max_length=20000)
 
 
+class Indicator(BaseModel):
+    ip: str = Field(max_length=45)
+    label: Label
+    source: Label
+
+    @field_validator("ip")
+    @classmethod
+    def canonical_ip(cls,value):
+        return str(ip_address(value.strip()))
+
+
 class Chat(BaseModel):
     message: str = Field(min_length=1,max_length=1000)
 
@@ -267,7 +279,7 @@ def ready():
 
 @app.get(V+"/auth/config")
 def config():
-    return {"demo": os.getenv("SENTINEL_DEMO", "1") == "1"}
+    return {"demo": os.getenv("SENTINEL_DEMO", "0") == "1"}
 
 
 @app.post(V+"/auth/register", status_code=201)
@@ -474,6 +486,8 @@ def add_rule(body: RuleInput,user=Depends(manage)):
 def update_rule(item_id: str,body: RuleInput,user=Depends(manage)):
     with workspace(user,True) as (db,t):
         get(db,t,"rules",item_id)
+        if item_id == "indicator:"+t:
+            error(409,"Manage watchlisted addresses from Threat Intel")
         db.execute("""UPDATE rules SET name=?,event_type=?,threshold=?,window=?,severity=?,enabled=?,version=version+1
             WHERE id=? AND tenant=?""", (body.name,body.event_type,body.threshold,body.window,body.severity,body.enabled,item_id,t))
         record(db,user,"rule.updated",item_id)
@@ -531,12 +545,16 @@ def investigate(item_id: str,user=Depends(write)):
         related = rows(db,"SELECT * FROM alerts WHERE tenant=? AND incident_id=? ORDER BY timestamp DESC LIMIT 20",(t,item_id))
         references = list(dict.fromkeys(e for alert in related for e in json.loads(alert["evidence"])))[:30]
         evidence = [get(db,t,"events",event_id) for event_id in references]
+        addresses = {event["ip"] for event in evidence if event["ip"]}
+        hits = [dict(hit) for ip in sorted(addresses) if (hit := db.execute(
+            "SELECT id,ip,label,source FROM indicators WHERE tenant=? AND ip=?", (t,ip)).fetchone())]
         citations = [{"id":e["id"],"source":e["source"],"event_type":e["event_type"],"timestamp":e["timestamp"]} for e in evidence]
         guidance = retrieve(db,t,incident["title"])
         report = {"summary":f"{len(related)} correlated alert(s) and {len(evidence)} recorded event(s) support review of {incident['hostname']}.",
                   "uncertainty":"Compromise and impact remain unverified. Confirm the activity with the asset owner.",
-                  "evidence":citations,"guidance":guidance,
-                  "trace":["Read tenant incident","Resolve linked alerts","Verify event references","Retrieve tenant playbooks"]}
+                  "evidence":citations,"guidance":guidance,"indicator_matches":hits,
+                  "trace":["Read tenant incident","Resolve linked alerts","Verify event references",
+                           "Check workspace watchlist","Retrieve tenant playbooks"]}
         report_id = uid()
         db.execute("INSERT INTO investigations VALUES (?,?,?,?,?)",(report_id,t,item_id,now(),json.dumps(report)))
         db.execute("UPDATE incidents SET status='Investigating' WHERE tenant=? AND id=?",(t,item_id))
@@ -574,6 +592,32 @@ def documents(user=Depends(read)):
         return rows(db,"SELECT * FROM documents WHERE tenant=? ORDER BY created DESC LIMIT 500",(t,))
 
 
+@app.get(V+"/indicators")
+def indicators(user=Depends(read)):
+    with workspace(user) as (db,t):
+        return rows(db,"SELECT id,ip,label,source,created FROM indicators WHERE tenant=? ORDER BY created DESC LIMIT 500",(t,))
+
+
+@app.post(V+"/indicators",status_code=201)
+def add_indicator(body: Indicator,user=Depends(manage)):
+    with workspace(user,True) as (db,t):
+        item_id = uid()
+        if not db.execute("INSERT OR IGNORE INTO indicators VALUES (?,?,?,?,?,?)",
+                          (item_id,t,body.ip,body.label,body.source,now())).rowcount:
+            error(409,"Address is already on the watchlist")
+        indicator_rule(db,t)
+        record(db,user,"indicator.created",item_id)
+        return get(db,t,"indicators",item_id)
+
+
+@app.delete(V+"/indicators/{item_id}",status_code=204)
+def delete_indicator(item_id: str,user=Depends(manage)):
+    with workspace(user,True) as (db,t):
+        get(db,t,"indicators",item_id)
+        db.execute("DELETE FROM indicators WHERE tenant=? AND id=?",(t,item_id))
+        record(db,user,"indicator.removed",item_id)
+
+
 @app.post(V+"/knowledge/documents",status_code=201)
 def add_document(body: Document,user=Depends(manage)):
     with workspace(user,True) as (db,t):
@@ -585,11 +629,14 @@ def add_document(body: Document,user=Depends(manage)):
 
 @app.post(V+"/copilot/chat")
 def chat(body: Chat,user=Depends(read)):
+    quota("copilot:"+user["id"],30,60)
     with workspace(user) as (db,t):
         matches = retrieve(db,t,body.message)
-        return {"answer": "\n\n".join(f"[{index}] {item['body']}" for index,item in enumerate(matches,1))
-                if matches else "No matching playbook passages. Try authentication, privileges, network egress, or evidence handling.",
-                "citations":matches}
+    if user["tenant"] != DEMO:
+        matches = rank_passages(body.message,matches)
+    return {"answer": "\n\n".join(f"[{index}] {item['body']}" for index,item in enumerate(matches,1))
+            if matches else "No matching playbook passages. Try authentication, privileges, network egress, or evidence handling.",
+            "citations":matches}
 
 
 @app.get(V+"/models")

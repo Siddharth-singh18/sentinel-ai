@@ -74,6 +74,11 @@ def setup(db):
     CREATE TABLE IF NOT EXISTS investigations(id TEXT PRIMARY KEY, tenant TEXT REFERENCES organizations(id), incident_id TEXT REFERENCES incidents(id), created REAL, report TEXT);
     CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, tenant TEXT REFERENCES organizations(id), incident_id TEXT REFERENCES incidents(id), target TEXT, kind TEXT, status TEXT, expires REAL, decided_by TEXT, result TEXT);
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, tenant TEXT REFERENCES organizations(id), title TEXT, body TEXT, created REAL);
+    CREATE TABLE IF NOT EXISTS indicators(
+        id TEXT PRIMARY KEY, tenant TEXT NOT NULL REFERENCES organizations(id),
+        ip TEXT NOT NULL, label TEXT NOT NULL, source TEXT NOT NULL, created REAL NOT NULL,
+        UNIQUE(tenant,ip)
+    );
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT REFERENCES organizations(id), actor TEXT, action TEXT, target TEXT, timestamp REAL);
     CREATE INDEX IF NOT EXISTS audit_recent ON audit(tenant,id DESC);
     CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
@@ -91,7 +96,7 @@ def setup(db):
     CREATE INDEX IF NOT EXISTS ingestion_pending ON ingestion_jobs(status,available);
     """)
     db.execute("BEGIN IMMEDIATE")
-    if os.getenv("SENTINEL_DEMO", "1") == "1" and not db.execute("SELECT 1 FROM organizations WHERE id=?", (DEMO,)).fetchone():
+    if os.getenv("SENTINEL_DEMO", "0") == "1" and not db.execute("SELECT 1 FROM organizations WHERE id=?", (DEMO,)).fetchone():
         seed(db)
 
 
@@ -112,6 +117,14 @@ def bootstrap(db, tenant, name):
                    [(uid(), tenant, *rule) for rule in DEFAULT_RULES])
     db.executemany("INSERT INTO documents VALUES (?,?,?,?,?)",
                    [(uid(), tenant, title, body, now()) for title, body in PLAYBOOKS])
+    indicator_rule(db,tenant)
+
+
+def indicator_rule(db, tenant):
+    rule_id = "indicator:"+tenant
+    db.execute("""INSERT OR IGNORE INTO rules(id,tenant,name,event_type,threshold,window,severity)
+        VALUES (?,?,'Watchlisted source address','@watchlist',1,600,'high')""", (rule_id,tenant))
+    return rule_id
 
 
 def audit(db, tenant, actor, action, target):
@@ -136,7 +149,8 @@ def ingest(db, tenant, event):
                (uid(), tenant, hostname, event["asset"].get("kind","Endpoint"), now()))
     alerts = []
     entity = json.dumps([hostname, username, ip])
-    rules = rows(db, "SELECT * FROM rules WHERE tenant=? AND enabled=1 AND event_type=?", (tenant, event["event_type"]))
+    rules = rows(db, "SELECT * FROM rules WHERE tenant=? AND enabled=1 AND event_type=? AND id<>?",
+                 (tenant,event["event_type"],"indicator:"+tenant))
     for rule in rules:
         # Evaluate windows ending at any already recorded event affected by this arrival.
         candidates = rows(db, """SELECT id,timestamp FROM events
@@ -159,6 +173,13 @@ def ingest(db, tenant, event):
             evidence = [item["id"] for item in candidates[start:index+1]][-100:]
             alerts.append(correlate(db, tenant, rule, hostname, entity, end, evidence))
             break
+    if ip and db.execute("SELECT 1 FROM indicators WHERE tenant=? AND ip=?",(tenant,ip)).fetchone():
+        rule = db.execute("SELECT * FROM rules WHERE tenant=? AND id=? AND enabled=1",
+                          (tenant,"indicator:"+tenant)).fetchone()
+        if rule and not db.execute("""SELECT 1 FROM alerts WHERE tenant=? AND rule_id=? AND entity=?
+            AND timestamp BETWEEN ? AND ?""",
+            (tenant,rule["id"],entity,timestamp-rule["window"],timestamp+rule["window"])).fetchone():
+            alerts.append(correlate(db,tenant,rule,hostname,entity,timestamp,[event_id]))
     return {"id": event_id, "duplicate": False, "alerts": alerts}
 
 
@@ -190,6 +211,8 @@ def seed(db):
     rng = random.Random(728)
     bootstrap(db, DEMO, "Sentinel Labs")
     base = now()
+    db.execute("INSERT INTO indicators VALUES (?,?,?,?,?,?)",
+               (uid(),DEMO,"203.0.113.42","Lab watchlist indicator","Synthetic demo",base))
     assets = ["auth-gateway-01", "prod-db-02", "edge-proxy-03", "finance-ws-07", "cloud-iam-01", "web-prod-04"]
     sources = ["linux_auth", "cloud_audit", "network", "windows", "application"]
     for index, hostname in enumerate(assets):

@@ -114,6 +114,25 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.call("POST","/events/import",{"format":"csv","content":"source\napplication"}).status_code,422)
         self.assertEqual(self.call("POST","/events/ingest",{**self.event(0),"timestamp":"2026-12-11T10:00:00"}).status_code,422)
 
+    def test_watchlist_is_scoped_and_cited(self):
+        indicator = self.call("POST","/indicators",{
+            "ip":"192.0.2.9","label":"Lab indicator","source":"Synthetic lab",
+        })
+        self.assertEqual(indicator.status_code,201,indicator.text)
+        self.assertEqual(len(self.call("POST","/events/ingest",self.event(0,"login_success")).json()["alerts"]),1)
+        incident = self.call("GET","/incidents").json()[0]
+        report = self.call("POST",f"/incidents/{incident['id']}/investigate").json()["report"]
+        self.assertEqual(report["indicator_matches"][0]["ip"],"192.0.2.9")
+        other = self.register("other@example.test","Other team")
+        self.assertEqual(self.call("GET","/indicators",session=other).json(),[])
+        self.assertEqual(self.call("POST","/events/ingest",self.event(0,"login_success"),session=other).json()["alerts"],[])
+        self.assertEqual(self.call("DELETE","/indicators/"+indicator.json()["id"]).status_code,204)
+        self.assertEqual(self.call("POST","/events/ingest",self.event(1,"login_success")).json()["alerts"],[])
+
+    def test_request_size_limit(self):
+        oversize = self.client.post("/api/v1/events/batch",content=b"x"*2_000_001)
+        self.assertEqual(oversize.status_code,413)
+
 
 if __name__ == "__main__":
     unittest.main()
