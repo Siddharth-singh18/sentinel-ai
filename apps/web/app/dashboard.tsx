@@ -30,9 +30,9 @@ export function IncidentsTable({ items, open }: { items: Incident[]; open: (id: 
   </tr>)}</tbody></table></div>;
 }
 
-export function Dashboard({ data, hours, setHours, navigate, open, live }: {
+export function Dashboard({ data, hours, setHours, navigate, open, live, polling }: {
   data: Overview; hours: string; setHours: (value: string) => void; navigate: (value: string) => void;
-  open: (id: string) => void; live: boolean;
+  open: (id: string) => void; live: boolean; polling: boolean;
 }) {
   const change = data.previous_events ? Math.round((data.events / data.previous_events - 1) * 100) : null;
   const critical = data.severity.find(item => item.severity === "critical")?.total ?? 0;
@@ -54,7 +54,7 @@ export function Dashboard({ data, hours, setHours, navigate, open, live }: {
         <p>Monitor telemetry, prioritize threats, and investigate incidents.</p>
       </div>
       <div className="hero-actions">
-        <span className={"live-indicator" + (live ? "" : " offline")}><i />{live ? "Live monitoring" : "Connecting"}</span>
+        <span className={"live-indicator" + (live || polling ? "" : " offline")}><i />{live ? "Live monitoring" : polling ? "Periodic updates" : "Connecting"}</span>
         <label className="select-button"><Clock3 size={15} /><select aria-label="Time range" value={hours} onChange={event => setHours(event.target.value)}>
           <option value="1">Last hour</option><option value="24">Last 24 hours</option><option value="168">Last 7 days</option>
         </select><ChevronDown size={13} /></label>

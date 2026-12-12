@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: sentinel-ai-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./apps/api/Dockerfile
+    dockerContext: ./apps/api
+    dockerCommand: /bin/sh -c 'exec /app/.venv/bin/python -m uvicorn sentinel.main:app --host 0.0.0.0 --port "${PORT:-8000}" --no-proxy-headers'
+    healthCheckPath: /ready
+    envVars:
+      - key: SENTINEL_DEMO
+        value: "0"
+      - key: SENTINEL_REGISTRATION
+        value: "0"
+      - key: SENTINEL_REQUIRE_POSTGRES
+        value: "1"
+      - key: SENTINEL_INLINE_WORKER
+        value: "1"
+      - key: SENTINEL_ORGANIZATION
+        value: Sentinel Staging
+      - key: SENTINEL_DATABASE_URL
+        sync: false
+      - key: SENTINEL_ADMIN_EMAIL
+        sync: false
+      - key: SENTINEL_ADMIN_PASSWORD
+        sync: false

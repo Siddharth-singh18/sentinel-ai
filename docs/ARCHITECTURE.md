@@ -5,13 +5,13 @@ flowchart LR
   Analyst[Analyst browser] --> Web[Next.js console and API proxy]
   Web --> API[FastAPI]
   Collector[Authorized collector] --> API
-  API --> DB[(SQLite WAL)]
+  API --> DB[(SQLite WAL or PostgreSQL)]
   Worker[Durable ingestion worker] --> DB
   API -->|Tenant alert SSE| Web
   API -. optional passage ranking .-> Model[Configured model endpoint]
 ```
 
-FastAPI resolves tenant and role from an opaque session or an ingestion-only API key. Passwords use per-user salted scrypt. Access tokens expire after 15 minutes and refresh tokens rotate on use. The admin can provision analysts, managers, or viewers. Tenant scope is enforced in queries and tested across two organizations. The persistence layer uses application-scoped queries and SQLite foreign keys.
+FastAPI resolves tenant and role from an opaque session or an ingestion-only API key. Passwords use per-user salted scrypt. Access tokens expire after 15 minutes and refresh tokens rotate on use. The admin can provision analysts, managers, or viewers. Tenant scope is enforced in queries and tested across two organizations. The persistence layer uses application-scoped queries and foreign keys. SQLite handles local storage. PostgreSQL supports hosted storage through the same transaction boundaries, with a database advisory lock serializing writes.
 
 Synchronous ingestion stores a validated batch and its resulting alerts in one transaction. Deferred ingestion acknowledges only after the job is persisted. Its worker commits events and job completion together. A rolled-back attempt leaves the job available for retry. Failed jobs remain inspectable. Event IDs deduplicate delivery within a workspace and deferred jobs additionally use request-level idempotency keys.
 

@@ -55,11 +55,12 @@ The browser test uses an isolated database. It exercises the dashboard, streamin
 
 ## Scope
 
-This release implements a **single-node, end-to-end SOC** based on the [blueprint](SentinelAI_Master_Blueprint.pdf). It uses SQLite WAL for telemetry, application state, and the durable worker queue. Copilot retrieves tenant-scoped passages and can use an optional model to rerank them. The ML page computes a time-split statistical anomaly baseline. Response execution is simulated.
+This release implements a **single-node, end-to-end SOC** based on the [blueprint](SentinelAI_Master_Blueprint.pdf). It uses SQLite WAL locally and supports PostgreSQL for hosted telemetry, application state, and the durable ingestion queue. Copilot retrieves tenant-scoped passages and can use an optional model to rerank them. The ML page computes a time-split statistical anomaly baseline. Response execution is simulated.
 
-PostgreSQL and Redis, external search and object storage, trained ML/DL models and a model registry, vector embeddings, LangGraph, and multi-node cloud deployment remain blueprint milestones. The proposed throughput, retrieval, and latency targets require benchmarks before making production claims.
+Redis, external search and object storage, trained ML/DL models and a model registry, vector embeddings, LangGraph, and multi-node cloud deployment remain blueprint milestones. The proposed throughput, retrieval, and latency targets require benchmarks before making production claims.
 
 - [Architecture and security boundaries](docs/ARCHITECTURE.md)
 - [API and integration examples](docs/API_SPEC.md)
 - [Operations and recovery](docs/OPERATIONS.md)
 - [Private HTTPS staging](docs/STAGING.md)
+- [Free hosting on Vercel, Render, and Neon](docs/FREE_HOSTING.md)

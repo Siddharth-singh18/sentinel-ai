@@ -19,6 +19,7 @@ const groups = [
     { name: "Audit Log", icon: Fingerprint }, { name: "Settings", icon: Settings },
   ] },
 ];
+const streamEnabled = process.env.NEXT_PUBLIC_SENTINEL_ALERT_STREAM !== "0";
 const pages = groups.flatMap(group => group.items);
 
 export function Brand() {
@@ -113,7 +114,7 @@ export default function Console() {
   },[tenant,api,hours,page]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!token || !streamEnabled) return;
     const controller = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
     let cursor = "";
@@ -216,7 +217,7 @@ export default function Console() {
       </header>
       <main className="content">
         {error && <div className="error-banner" role="alert">{error}<button className="icon-button" aria-label="Dismiss error" onClick={() => setError("")}><X size={15} /></button></div>}
-        {page === "Overview" ? overview ? <Dashboard data={overview} hours={hours} setHours={setHours} navigate={go} open={openIncident} live={live} />
+        {page === "Overview" ? overview ? <Dashboard data={overview} hours={hours} setHours={setHours} navigate={go} open={openIncident} live={live} polling={!streamEnabled} />
           : <div className="loading"><Activity size={20}/> Loading operations overview…</div>
           : <Module key={page+tenant} page={page} api={api} session={session} org={workspace} open={openIncident} eventQuery={eventQuery} signOut={signOut} />}
       </main>

@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 120;
 
 async function proxy(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
   const base = process.env.SENTINEL_API_URL || "http://127.0.0.1:8000";
